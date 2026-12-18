@@ -13,6 +13,7 @@
 import Foundation
 import Observation
 import AVFoundation
+import os
 import AppKit
 import SwiftUI
 
@@ -345,16 +346,16 @@ final class OnboardingController {
     // MARK: - Enrollment
 
     /// 9 poses x 2 samples = 18 total, enough for a stable template without overlong holds.
-    private let samplesPerPose = 2
+    private let samplesPerPose = 3
     /// Consecutive matching frames required before a capture fires — debounces a lucky
     /// frame near a pose boundary.
-    private let requiredMatchStreak = 3
+    private let requiredMatchStreak = 2
     /// Wait this long after yaw/pitch matches before samples count, so the user has
     /// settled into the turn rather than being captured mid-motion.
-    private let poseHoldDuration: Duration = .milliseconds(500)
+    private let poseHoldDuration: Duration = .milliseconds(250)
     /// Permissive floor for Vision's capture-quality score (no fixed universal cutoff) —
     /// better to accept a mediocre sample than stall the whole flow.
-    private let qualityFloor: Float = 0.2
+    private let qualityFloor: Float = 0.12
     /// Hold off accepting captures this long once the camera comes up, so the first
     /// samples aren't taken mid-blink. Detection still runs during this window.
     private let initialCaptureDelay: Duration = .seconds(1.5)
@@ -365,16 +366,20 @@ final class OnboardingController {
 
     // Pose-matching bands, in radians. Yaw: left turn is positive, matching the mirrored
     // preview. Pitch's sign is the opposite of the initial guess — see `pitchMatches` below.
-    private let yawInnerThreshold: Float = 0.24
-    private let yawCenterTolerance: Float = 0.18
-    private let yawOuterCap: Float = 0.51
-    private let pitchInnerThreshold: Float = 0.17
-    private let pitchCenterTolerance: Float = 0.15
-    private let pitchOuterCap: Float = 0.37
-    /// If a pose takes longer than this, matching bands widen by `stallWidenFactor` so an
-    /// unusual camera angle can't permanently strand the user.
-    private let stallTimeout: Duration = .seconds(12)
-    private let stallWidenFactor: Float = 1.25
+    // Local build: turns are measured from the user's own resting angle, in any order.
+    private let yawTurn: Float = 0.17
+    private let pitchTurn: Float = 0.10
+    private let yawOuterCap: Float = 0.75
+    private let pitchOuterCap: Float = 0.60
+    private let guidedOrder: [EnrollmentPose] = [.center, .left, .top, .right, .bottom]
+    private var donePoses: Set<EnrollmentPose> = []
+    private var matchingPose: EnrollmentPose?
+    private var restSamples: [(yaw: Float, pitch: Float)] = []
+    private var restYaw: Float { restSamples.isEmpty ? 0 : restSamples.map(\.yaw).reduce(0, +) / Float(restSamples.count) }
+    private var restPitch: Float { restSamples.isEmpty ? 0 : restSamples.map(\.pitch).reduce(0, +) / Float(restSamples.count) }
+    private var pendingRest: [(yaw: Float, pitch: Float)] = []
+    private var captureIssue: String?
+    private let enrollLog = Logger(subsystem: "local.glance.custom", category: "enroll")
 
     private(set) var currentPoseIndex = 0
     private(set) var capturedForCurrentPose = 0
@@ -446,7 +451,7 @@ final class OnboardingController {
     private var poseHoldStartedAt: ContinuousClock.Instant?
 
     var currentPose: EnrollmentPose? {
-        EnrollmentPose(rawValue: currentPoseIndex)
+        guidedOrder.first { !donePoses.contains($0) }
     }
 
     /// Copy shown under the camera: pose guidance, a closer-up prompt, or the
@@ -455,7 +460,16 @@ final class OnboardingController {
         if enrollmentComplete { return "Face captured" }
         if let excessiveTurn { return excessiveTurn.instruction }
         if isTooFar { return "Bring your face closer" }
-        return currentPose?.instruction ?? ""
+        if !faceDetected { return "Yüz görünmüyor" }
+        if let captureIssue { return captureIssue }
+        switch currentPose {
+        case .center: return "Kameraya düz bak"
+        case .left: return "Başını sola çevir"
+        case .top: return "Başını yukarı kaldır"
+        case .right: return "Başını sağa çevir"
+        case .bottom: return "Başını aşağı eğ"
+        default: return ""
+        }
     }
 
     /// Where the head is currently turned, for the ring's live indicator.
@@ -477,8 +491,8 @@ final class OnboardingController {
               let yaw = currentYaw, let pitch = currentPitch else { return nil }
 
         // Vision inverts both axes vs. the screen: +yaw turns left, +pitch looks down.
-        let x = Double(-yaw / (yawInnerThreshold / pose.matchLeniency))
-        let y = Double(-pitch / (pitchInnerThreshold / pose.matchLeniency))
+        let x = Double(-(yaw - restYaw) / yawTurn)
+        let y = Double(-(pitch - restPitch) / pitchTurn)
 
         let magnitude = (x * x + y * y).squareRoot()
         guard magnitude > headTurnDeadzone else { return nil }
@@ -494,7 +508,7 @@ final class OnboardingController {
     }
 
     var overallEnrollmentProgress: Double {
-        let total = Double(EnrollmentPose.allCases.count * samplesPerPose)
+        let total = Double(guidedOrder.count * samplesPerPose)
         let done = Double(currentPoseIndex * samplesPerPose + capturedForCurrentPose)
         return min(done / total, 1.0)
     }
@@ -631,6 +645,10 @@ final class OnboardingController {
         currentPoseIndex = 0
         capturedForCurrentPose = 0
         capturedPoses = []
+        donePoses = []
+        matchingPose = nil
+        restSamples = []
+        captureIssue = nil
         matchStreak = 0
         poseHoldStartedAt = nil
         isTooFar = false
@@ -876,22 +894,25 @@ final class OnboardingController {
         }
 
         let qualityOK = result.quality.map { $0 >= qualityFloor } ?? true
-        // Only a 5-point alignment is reliably canonical; a 2-point/padded-crop fallback
-        // isn't accepted toward enrollment.
         let alignmentOK = result.alignmentTier == .fivePoint
-        let widened = ContinuousClock.now - poseStartedAt > stallTimeout
-        let poseOK = poseMatches(yaw: yaw, pitch: pitch, pose: pose, widened: widened)
-        guard qualityOK, alignmentOK, !isTooFar,
-              excessiveTurnDirection(yaw: yaw, pitch: pitch) == nil, poseOK else {
+        let target = matchedPose(yaw: yaw, pitch: pitch)
+        enrollLog.notice("yaw \(yaw, format: .fixed(precision: 2)) pitch \(pitch, format: .fixed(precision: 2)) rest \(self.restYaw, format: .fixed(precision: 2))/\(self.restPitch, format: .fixed(precision: 2)) quality \(result.quality ?? -1, format: .fixed(precision: 2)) align \(alignmentOK) target \(target?.name ?? "-", privacy: .public) done \(self.donePoses.count)")
+        captureIssue = !alignmentOK ? "Yüz hatları seçilemiyor" : (!qualityOK ? "Yüzünü aydınlat" : nil)
+        guard qualityOK, alignmentOK, let target else {
             matchStreak = 0
+            matchingPose = nil
             poseHoldStartedAt = nil
             return
         }
-
-        if poseHoldStartedAt == nil {
+        if target != matchingPose {
+            matchingPose = target
+            matchStreak = 0
+            capturedForCurrentPose = 0
+            collectedSamples.removeAll { $0.pose == target }
+            if target == .center { restSamples = [] }
             poseHoldStartedAt = .now
         }
-        guard ContinuousClock.now - poseHoldStartedAt! >= poseHoldDuration else { return }
+        guard let held = poseHoldStartedAt, ContinuousClock.now - held >= poseHoldDuration else { return }
 
         matchStreak += 1
         guard matchStreak >= requiredMatchStreak else { return }
@@ -899,40 +920,40 @@ final class OnboardingController {
 
         collectedSamples.append(CollectedSample(
             embedding: result.embedding,
-            pose: pose,
+            pose: target,
             quality: result.quality,
             capturedAt: Date()
         ))
         capturedForCurrentPose += 1
+        pendingRest.append((yaw, pitch))
 
-        if capturedForCurrentPose >= samplesPerPose {
-            if pose == .center {
-                centerPulseTick += 1
-            } else {
-                capturedPoses.insert(pose)
-            }
-            currentPoseIndex += 1
-            capturedForCurrentPose = 0
-            poseStartedAt = .now
-            poseHoldStartedAt = nil
-            if currentPoseIndex >= EnrollmentPose.allCases.count {
-                await finishEnrollment()
-            }
+        guard capturedForCurrentPose >= samplesPerPose else { return }
+        switch target {
+        case .center: restSamples = Array(pendingRest.suffix(samplesPerPose)); centerPulseTick += 1
+        case .left: capturedPoses.formUnion([.left, .topLeft])
+        case .top: capturedPoses.formUnion([.top, .topRight])
+        case .right: capturedPoses.formUnion([.right, .bottomRight])
+        default: capturedPoses.formUnion([.bottom, .bottomLeft])
         }
+        donePoses.insert(target)
+        currentPoseIndex = donePoses.count
+        capturedForCurrentPose = 0
+        matchingPose = nil
+        poseStartedAt = .now
+        poseHoldStartedAt = nil
+        if currentPose == nil { await finishEnrollment() }
     }
 
-    private func poseMatches(yaw: Float, pitch: Float, pose: EnrollmentPose, widened: Bool) -> Bool {
-        let factor = (widened ? stallWidenFactor : 1.0) * pose.matchLeniency
-        return yawMatches(yaw, band: pose.yawBand, factor: factor)
-            && pitchMatches(pitch, band: pose.pitchBand, factor: factor)
-    }
-
-    private func yawMatches(_ yaw: Float, band: EnrollmentPose.YawBand, factor: Float) -> Bool {
-        switch band {
-        case .none: return abs(yaw) < yawCenterTolerance * factor
-        case .left: return yaw > yawInnerThreshold / factor && yaw < yawOuterCap
-        case .right: return yaw < -yawInnerThreshold / factor && yaw > -yawOuterCap
+    /// Center first, then whichever remaining direction the head is mostly turned toward.
+    private func matchedPose(yaw: Float, pitch: Float) -> EnrollmentPose? {
+        guard donePoses.contains(.center) else {
+            return abs(yaw) < 0.30 && abs(pitch) < 0.35 ? .center : nil
         }
+        let x = (yaw - restYaw) / yawTurn
+        let y = (pitch - restPitch) / pitchTurn
+        guard max(abs(x), abs(y)) >= 1 else { return nil }
+        let pose: EnrollmentPose = abs(x) >= abs(y) ? (x > 0 ? .left : .right) : (y < 0 ? .top : .bottom)
+        return donePoses.contains(pose) ? nil : pose
     }
 
     /// Reports the dominant axis when a user has gone beyond enrollment's safe pose
@@ -959,16 +980,6 @@ final class OnboardingController {
             return yaw > 0 ? .left : .right
         }
         return pitch < 0 ? .up : .down
-    }
-
-    /// Confirmed empirically: Vision reports negative pitch for "looking up" and positive
-    /// for "looking down" — the opposite of the initial guess.
-    private func pitchMatches(_ pitch: Float, band: EnrollmentPose.PitchBand, factor: Float) -> Bool {
-        switch band {
-        case .none: return abs(pitch) < pitchCenterTolerance * factor
-        case .up: return pitch < -pitchInnerThreshold / factor && pitch > -pitchOuterCap
-        case .down: return pitch > pitchInnerThreshold / factor && pitch < pitchOuterCap
-        }
     }
 
     /// Runs the camera-complete sequence (instructions fade, preview fades, checkmark

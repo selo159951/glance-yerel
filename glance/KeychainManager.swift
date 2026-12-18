@@ -34,7 +34,7 @@ enum KeychainError: LocalizedError {
 }
 
 enum KeychainManager {
-    nonisolated static let service = "com.jonathan.glance"
+    nonisolated static let service = "local.glance.custom"
 
     /// Attributes-only existence check — never prompts, even for access-controlled items.
     nonisolated static func exists(account: String) -> Bool {
@@ -112,7 +112,14 @@ enum KeychainManager {
             addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         }
 
-        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        var status = SecItemAdd(addQuery as CFDictionary, nil)
+        // Local ad-hoc build: no keychain-access-group, so user-presence items are unavailable.
+        // Fall back to the login keychain, readable by this app without a prompt.
+        if status == errSecMissingEntitlement {
+            addQuery.removeValue(forKey: kSecAttrAccessControl as String)
+            addQuery.removeValue(forKey: kSecAttrAccessible as String)
+            status = SecItemAdd(addQuery as CFDictionary, nil)
+        }
         if status == errSecSuccess { return }
         // Another save may have added the item after our update reported
         // not-found. Complete that competing replacement with an update instead

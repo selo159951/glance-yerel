@@ -56,12 +56,12 @@ final class UpdaterController {
     /// Safe to call even with a placeholder `SUPublicEDKey` — `SPUStandardUpdaterController` logs and alerts on a misconfigured
     /// Sparkle setup itself rather than throwing.
     func start() {
-        controller.startUpdater()
+        // Disabled in the local build.
     }
 
     /// User-initiated "Check for Updates" — shows Sparkle's standard progress UI.
     func checkForUpdates() {
-        controller.checkForUpdates(nil)
+        // Disabled in the local build.
     }
 }
 
